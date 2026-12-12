@@ -1367,13 +1367,13 @@ async function backgroundRefresh() {
   const followed = /* @__PURE__ */ new Set();
   for (const u of Object.values(accounts.data.users)) for (const f of u.favourites ?? []) if (f.src === "ft") followed.add(f.div);
   for (const [id, d] of Object.entries(divisions.data.divisions)) if (d.viewed && now() - Date.parse(d.viewed) < VIEWED_DAYS * 864e5) followed.add(id);
-  const due2 = [...followed].map((id) => divisions.data.divisions[id]).filter((d) => d && d.link && now() - Date.parse(d.updated || 0) > TTL).sort((a, b) => Date.parse(a.updated || 0) - Date.parse(b.updated || 0));
+  const due2 = [...followed].map((id) => divisions.data.divisions[id]).filter((d) => d && now() - Date.parse(d.updated || 0) > TTL).sort((a, b) => Date.parse(a.updated || 0) - Date.parse(b.updated || 0));
   for (const d of due2) {
     const q = quota();
     if (q.refresh >= REFRESH_PER_DAY || !env2.APIFY_TOKEN && !env2.FULLTIME_API_URL) break;
     q.refresh++;
     divisions.save();
-    await refreshDivision(d.id, d.link, "refresh").catch(() => {
+    await refreshDivision(d.id, d.link || parseDivisionRef(d.id).link, "refresh").catch(() => {
     });
   }
 }
@@ -1572,12 +1572,12 @@ async function api(req, res, url) {
         d.viewed = (/* @__PURE__ */ new Date()).toISOString();
         divisions.save();
       }
-      if (r.stale && !runs.has(dm[1]) && d.link && (env2.APIFY_TOKEN || env2.FULLTIME_API_URL)) {
+      if (r.stale && !runs.has(dm[1]) && (env2.APIFY_TOKEN || env2.FULLTIME_API_URL)) {
         const q = quota();
         if (q.refresh < REFRESH_PER_DAY) {
           q.refresh++;
           divisions.save();
-          void refreshDivision(dm[1], d.link, "refresh").catch(() => {
+          void refreshDivision(dm[1], d.link || parseDivisionRef(dm[1]).link, "refresh").catch(() => {
           });
           r.refreshing = true;
         }

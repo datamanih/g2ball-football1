@@ -1001,8 +1001,10 @@ var HOST = env2.HOST || "0.0.0.0";
 var DATA_DIR = path.resolve(ROOT, env2.DATA_DIR || "data");
 var STATIC_DIR = path.resolve(ROOT, env2.STATIC_DIR || "site");
 var TTL = +(env2.DIVISION_TTL_HOURS || 6) * 36e5;
-var NEW_PER_DAY = +(env2.NEW_DIVISIONS_PER_DAY || 20);
-var REFRESH_PER_DAY = +(env2.REFRESH_RUNS_PER_DAY || 40);
+var NEW_PER_DAY = +(env2.NEW_DIVISIONS_PER_DAY || 8);
+var REFRESH_PER_DAY = +(env2.REFRESH_RUNS_PER_DAY || 12);
+var APIFY_MEMORY_MB = +(env2.APIFY_MEMORY_MB || 512);
+var VIEWED_DAYS = 14;
 var SIGNUPS_PER_HOUR = +(env2.SIGNUPS_PER_HOUR || 20);
 var TRUST_PROXY = env2.TRUST_PROXY === "1" || env2.TRUST_PROXY === "true";
 var MAX_FAVS = 5;
@@ -1285,7 +1287,8 @@ async function apify(pathname, init = {}) {
 async function findActor() {
   if (actorId) return actorId;
   const list = await apify("/acts?my=true&limit=100");
-  const hit = (list.items ?? []).find((a) => /g2ball.*full.?time|fulltime.*feed/i.test(`${a.name} ${a.title ?? ""}`));
+  const items = list.items ?? [];
+  const hit = items.find((a) => /g2ball.*full.?time|fulltime.*feed/i.test(`${a.name} ${a.title ?? ""}`)) ?? (items.length === 1 ? items[0] : null);
   if (!hit) throw new Error("Apify: no G2Ball Full-Time actor found on this account. Set APIFY_ACTOR.");
   actorId = hit.id;
   console.log(`Using Apify actor ${hit.username}~${hit.name} (${hit.id})`);
@@ -1303,12 +1306,12 @@ async function viaFullTimeApi(id) {
 async function viaApify(id, link) {
   if (!env2.APIFY_TOKEN) throw new Error("This site has no Apify key set up yet, so new Full-Time divisions can't be added. Ask the site owner to set APIFY_TOKEN.");
   const actor = await findActor();
-  const input = { startUrls: [{ url: link }], storeName: `g2ball-web-${id}` };
-  const run = await apify(`/acts/${encodeURIComponent(actor)}/runs?timeout=600&memory=2048`, { method: "POST", body: JSON.stringify(input) });
+  const input = { proxy: { useApifyProxy: false }, startUrls: [{ url: link }], storeName: `g2ball-web-${id}` };
+  const run = await apify(`/acts/${encodeURIComponent(actor)}/runs?timeout=900&memory=${APIFY_MEMORY_MB}`, { method: "POST", body: JSON.stringify(input) });
   const t0 = now();
   let status = run.status, runId = run.id;
   while (!["SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"].includes(status)) {
-    if (now() - t0 > 11 * 6e4) throw new Error("Full-Time took too long to answer. Try again later.");
+    if (now() - t0 > 16 * 6e4) throw new Error("Full-Time took too long to answer. Try again later.");
     await new Promise((r) => setTimeout(r, 8e3));
     status = (await apify(`/actor-runs/${runId}`)).status;
   }
@@ -1331,7 +1334,7 @@ function refreshDivision(id, link, reason) {
       if (prev) {
         for (const k of ["table", "fixtures", "results"]) if (!clean[k].length && prev[k]?.length) clean[k] = prev[k];
       }
-      divisions.data.divisions[id] = { ...clean, name: clean.name || prev?.name || "", updated: (/* @__PURE__ */ new Date()).toISOString(), source: d.source, link };
+      divisions.data.divisions[id] = { ...clean, name: clean.name || prev?.name || "", updated: (/* @__PURE__ */ new Date()).toISOString(), source: d.source, link, ...prev?.viewed ? { viewed: prev.viewed } : {} };
       delete divisions.data.divisions[id].lastError;
       divisions.save();
       console.log(`Division ${id} ${reason}: ${clean.table.length} table rows, ${clean.fixtures.length} fixtures, ${clean.results.length} results`);
@@ -1363,6 +1366,7 @@ function divisionResponse(id) {
 async function backgroundRefresh() {
   const followed = /* @__PURE__ */ new Set();
   for (const u of Object.values(accounts.data.users)) for (const f of u.favourites ?? []) if (f.src === "ft") followed.add(f.div);
+  for (const [id, d] of Object.entries(divisions.data.divisions)) if (d.viewed && now() - Date.parse(d.viewed) < VIEWED_DAYS * 864e5) followed.add(id);
   const due2 = [...followed].map((id) => divisions.data.divisions[id]).filter((d) => d && d.link && now() - Date.parse(d.updated || 0) > TTL).sort((a, b) => Date.parse(a.updated || 0) - Date.parse(b.updated || 0));
   for (const d of due2) {
     const q = quota();
@@ -1526,6 +1530,13 @@ async function api(req, res, url) {
     if (!ref) return fail(res, 400, "Paste a Full-Time division link (it contains selectedDivision=\u2026) or the division ID number.");
     const r = divisionResponse(ref.id);
     if (r.status === "ready" || r.status === "pending") {
+      if (r.status === "ready") {
+        const d = divisions.data.divisions[ref.id];
+        if (!d.viewed || now() - Date.parse(d.viewed) > 36e5) {
+          d.viewed = (/* @__PURE__ */ new Date()).toISOString();
+          divisions.save();
+        }
+      }
       if (r.status === "ready" && r.stale && !runs.has(ref.id) && (env2.APIFY_TOKEN || env2.FULLTIME_API_URL)) {
         const q2 = quota();
         if (q2.refresh < REFRESH_PER_DAY) {
@@ -1553,7 +1564,27 @@ async function api(req, res, url) {
     return send(res, 202, { status: "pending", started: now() });
   }
   const dm = /^\/fulltime\/division\/(\d{3,15})$/.exec(p);
-  if (dm && m === "GET") return send(res, 200, divisionResponse(dm[1]));
+  if (dm && m === "GET") {
+    const r = divisionResponse(dm[1]);
+    if (r.status === "ready") {
+      const d = divisions.data.divisions[dm[1]];
+      if (!d.viewed || now() - Date.parse(d.viewed) > 36e5) {
+        d.viewed = (/* @__PURE__ */ new Date()).toISOString();
+        divisions.save();
+      }
+      if (r.stale && !runs.has(dm[1]) && d.link && (env2.APIFY_TOKEN || env2.FULLTIME_API_URL)) {
+        const q = quota();
+        if (q.refresh < REFRESH_PER_DAY) {
+          q.refresh++;
+          divisions.save();
+          void refreshDivision(dm[1], d.link, "refresh").catch(() => {
+          });
+          r.refreshing = true;
+        }
+      }
+    }
+    return send(res, 200, r);
+  }
   return fail(res, 404, "Not found");
 }
 var TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".json": "application/json", ".txt": "text/plain; charset=utf-8", ".webp": "image/webp", ".woff2": "font/woff2", ".apk": "application/vnd.android.package-archive" };

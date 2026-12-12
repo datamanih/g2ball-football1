@@ -1322,6 +1322,42 @@ async function viaApify(id, link) {
   }
   return { ...d, source: "apify" };
 }
+var apifyUser = null;
+async function sharedFeedAll() {
+  if (!env2.APIFY_TOKEN) return null;
+  const store2 = env2.APIFY_SHARED_STORE || "g2ball-fulltime";
+  apifyUser ??= (await apify("/users/me")).username;
+  const r = await fetch(`https://api.apify.com/v2/key-value-stores/${encodeURIComponent(`${apifyUser}~${store2}`)}/records/FEED`, { headers: { Authorization: `Bearer ${env2.APIFY_TOKEN}` }, signal: AbortSignal.timeout(3e4) });
+  return r.ok ? r.json() : null;
+}
+async function sharedFeed(id) {
+  const f = await sharedFeedAll();
+  const d = f?.divisions?.find((x) => String(x.id) === String(id));
+  return d ? cleanDivision({ ...d, id }) : null;
+}
+async function syncSharedFeed() {
+  const f = await sharedFeedAll().catch(() => null);
+  if (!f?.updated || !Array.isArray(f.divisions)) return;
+  let n = 0;
+  for (const raw of f.divisions) {
+    const id = String(raw.id ?? "");
+    const prev = divisions.data.divisions[id];
+    if (!prev || prev.sharedAt && Date.parse(prev.sharedAt) >= Date.parse(f.updated)) continue;
+    const d = cleanDivision({ ...raw, id });
+    for (const k of ["table", "fixtures", "results"]) if (d[k].length) prev[k] = d[k];
+    prev.sharedAt = f.updated;
+    if (d.table.length && d.results.length) {
+      delete prev.partial;
+      if (Date.parse(f.updated) > Date.parse(prev.updated || 0)) prev.updated = f.updated;
+      delete prev.lastError;
+    }
+    n++;
+  }
+  if (n) {
+    divisions.save();
+    console.log(`Shared Full-Time feed (${f.updated}): updated ${n} division(s)`);
+  }
+}
 function refreshDivision(id, link, reason) {
   const cur = runs.get(id);
   if (cur) return cur.promise;
@@ -1331,10 +1367,20 @@ function refreshDivision(id, link, reason) {
       const d = await viaFullTimeApi(id).catch(() => null) ?? await viaApify(id, link);
       const prev = divisions.data.divisions[id];
       const clean = cleanDivision({ ...d, id });
-      if (prev) {
-        for (const k of ["table", "fixtures", "results"]) if (!clean[k].length && prev[k]?.length) clean[k] = prev[k];
+      if (["table", "fixtures", "results"].some((k) => !clean[k].length)) {
+        const sf = await sharedFeed(id).catch(() => null);
+        if (sf) {
+          for (const k of ["table", "fixtures", "results"]) if (!clean[k].length && sf[k]?.length) clean[k] = sf[k];
+        }
       }
-      divisions.data.divisions[id] = { ...clean, name: clean.name || prev?.name || "", updated: (/* @__PURE__ */ new Date()).toISOString(), source: d.source, link, ...prev?.viewed ? { viewed: prev.viewed } : {} };
+      let partial = false;
+      if (prev) {
+        for (const k of ["table", "fixtures", "results"]) if (!clean[k].length && prev[k]?.length) {
+          clean[k] = prev[k];
+          partial = true;
+        }
+      }
+      divisions.data.divisions[id] = { ...clean, name: clean.name || prev?.name || "", updated: (/* @__PURE__ */ new Date()).toISOString(), source: d.source, link, ...partial ? { partial: true } : {}, ...prev?.viewed ? { viewed: prev.viewed } : {} };
       delete divisions.data.divisions[id].lastError;
       divisions.save();
       console.log(`Division ${id} ${reason}: ${clean.table.length} table rows, ${clean.fixtures.length} fixtures, ${clean.results.length} results`);
@@ -1356,18 +1402,22 @@ function refreshDivision(id, link, reason) {
   runs.set(id, entry);
   return entry.promise;
 }
+function isStale(d) {
+  return now() - Date.parse(d.updated || 0) > (d.partial ? 36e5 : TTL);
+}
 function divisionResponse(id) {
   const d = divisions.data.divisions[id];
   const run = runs.get(id);
   if (!d) return run?.error ? { status: "error", error: run.error } : run ? { status: "pending", started: run.started } : { status: "missing" };
-  const stale = now() - Date.parse(d.updated || 0) > TTL;
+  const stale = isStale(d);
   return { status: "ready", refreshing: !!run && !run.error, stale, division: d };
 }
 async function backgroundRefresh() {
+  await syncSharedFeed();
   const followed = /* @__PURE__ */ new Set();
   for (const u of Object.values(accounts.data.users)) for (const f of u.favourites ?? []) if (f.src === "ft") followed.add(f.div);
   for (const [id, d] of Object.entries(divisions.data.divisions)) if (d.viewed && now() - Date.parse(d.viewed) < VIEWED_DAYS * 864e5) followed.add(id);
-  const due2 = [...followed].map((id) => divisions.data.divisions[id]).filter((d) => d && now() - Date.parse(d.updated || 0) > TTL).sort((a, b) => Date.parse(a.updated || 0) - Date.parse(b.updated || 0));
+  const due2 = [...followed].map((id) => divisions.data.divisions[id]).filter((d) => d && isStale(d)).sort((a, b) => Date.parse(a.updated || 0) - Date.parse(b.updated || 0));
   for (const d of due2) {
     const q = quota();
     if (q.refresh >= REFRESH_PER_DAY || !env2.APIFY_TOKEN && !env2.FULLTIME_API_URL) break;
@@ -1378,6 +1428,7 @@ async function backgroundRefresh() {
   }
 }
 setInterval(() => void backgroundRefresh(), 30 * 6e4).unref();
+setTimeout(() => void syncSharedFeed(), 15e3).unref();
 async function api(req, res, url) {
   const p = url.pathname.replace(/^.*?\/api\//, "/");
   const m = req.method;

@@ -493,7 +493,7 @@ try {
       keyId: env.APNS_KEY_ID.trim(),
       teamId: env.APNS_TEAM_ID.trim(),
       topic: (env.APNS_TOPIC ?? "uk.g2ball.football").trim(),
-      host: env.APNS_SANDBOX === "1" ? "https://api.sandbox.push.apple.com" : "https://api.push.apple.com"
+      host: env.APNS_HOST_TEST || (env.APNS_SANDBOX === "1" ? "https://api.sandbox.push.apple.com" : "https://api.push.apple.com")
     };
   }
 } catch (e) {
@@ -547,6 +547,104 @@ async function sendLive(hex, aps) {
   );
   console.log(`push live-${aps.event} \u2192 iPhone ${r}`);
   return r;
+}
+var manageHost = () => env.APNS_MANAGE_HOST_TEST || (env.APNS_SANDBOX === "1" ? "https://api-manage-broadcast.sandbox.push.apple.com:2195" : "https://api-manage-broadcast.push.apple.com:2196");
+var mh2 = null;
+function manageSession() {
+  if (mh2 && !mh2.closed && !mh2.destroyed) return mh2;
+  mh2 = http2.connect(manageHost());
+  mh2.on("error", () => {
+    mh2 = null;
+  });
+  mh2.on("goaway", () => {
+    mh2 = null;
+  });
+  return mh2;
+}
+function h2Request(sess, head, body) {
+  return new Promise((resolve) => {
+    let done = false;
+    const end = (r) => {
+      if (!done) {
+        done = true;
+        resolve(r);
+      }
+    };
+    try {
+      const req = sess().request({ authorization: `bearer ${apnsToken()}`, ...head });
+      let status = 0, headers = {}, text = "";
+      req.setTimeout(2e4, () => {
+        req.close();
+        end({ status: 0, headers: {}, body: "timeout" });
+      });
+      req.on("response", (h) => {
+        headers = h;
+        status = Number(h[":status"]);
+      });
+      req.on("data", (c) => {
+        text += c;
+      });
+      req.on("end", () => end({ status, headers, body: text }));
+      req.on("error", (e) => end({ status: 0, headers: {}, body: e.message }));
+      req.end(body);
+    } catch (e) {
+      end({ status: 0, headers: {}, body: e.message });
+    }
+  });
+}
+var reasonOf = (b) => {
+  try {
+    return JSON.parse(b).reason;
+  } catch {
+    return b.slice(0, 80);
+  }
+};
+var channelsOff = 0;
+async function createChannel() {
+  if (!apns || Date.now() - channelsOff < 30 * 6e4) return null;
+  const r = await h2Request(
+    manageSession,
+    { ":method": "POST", ":path": `/1/apps/${apns.topic}/channels`, "content-type": "application/json" },
+    JSON.stringify({ "message-storage-policy": 1, "push-type": "LiveActivity" })
+  );
+  const id = r.headers["apns-channel-id"];
+  if (r.status === 201 && typeof id === "string") {
+    console.log("push live channel created");
+    return id;
+  }
+  channelsOff = Date.now();
+  console.warn(`push live channel create failed: ${r.status} ${reasonOf(r.body)} (using per-phone tokens)`);
+  return null;
+}
+async function deleteChannel(id) {
+  if (!apns) return false;
+  const r = await h2Request(manageSession, { ":method": "DELETE", ":path": `/1/apps/${apns.topic}/channels`, "apns-channel-id": id });
+  return r.status === 204 || r.status === 404;
+}
+async function broadcastLive(channel, aps) {
+  if (!apns) return "error";
+  const r = await h2Request(apnsSession, {
+    ":method": "POST",
+    ":path": `/4/broadcasts/apps/${apns.topic}`,
+    "apns-channel-id": channel,
+    "apns-push-type": "liveactivity",
+    "apns-priority": "10",
+    "apns-expiration": String(Math.floor(Date.now() / 1e3) + 900),
+    "content-type": "application/json"
+  }, JSON.stringify({ aps: { timestamp: Math.floor(Date.now() / 1e3), ...aps } }));
+  const out = r.status === 200 ? "ok" : r.status === 404 || r.status === 410 ? "gone" : "error";
+  console.log(`push live-${aps.event} \u2192 channel ${out}${out === "ok" ? "" : ` (${r.status} ${reasonOf(r.body)})`}`);
+  return out;
+}
+function iosMajor(ua) {
+  const w = /iPhone OS (\d+)_/.exec(ua ?? "");
+  if (w) return +w[1];
+  const d = /Darwin\/(\d+)\./.exec(ua ?? "");
+  if (d) {
+    const n = +d[1];
+    return n >= 25 ? 26 + (n - 25) : n - 6;
+  }
+  return void 0;
 }
 function apnsPost(hex, payload, head) {
   return new Promise((resolve) => {
@@ -686,7 +784,7 @@ var cleanTeam = (t) => {
   const league = typeof t.league === "string" && /^[\w.-]{1,40}$/.test(t.league) ? t.league : void 0;
   return { id, league, name: String(t.name ?? "").trim().slice(0, 60) || "Team" };
 };
-function registerDevice(store2, body) {
+function registerDevice(store2, body, ua) {
   const token = typeof body?.token === "string" ? body.token.trim() : "";
   if (!/^[\w:.-]{20,400}$/.test(token)) throw Object.assign(new Error("Invalid push token"), { status: 400 });
   const key = crypto.createHash("sha256").update(token).digest("hex").slice(0, 32);
@@ -718,28 +816,73 @@ function registerDevice(store2, body) {
   }
   const ib = body.ios;
   const ios = token.startsWith("apns:") && ib && typeof ib === "object" ? { live: ib.live !== false, ts: ib.ts !== false } : void 0;
-  store2.data.devices[key] = { ...ios ? { ios } : {}, teams, prefs, ...sports ? { sports } : {}, ...leagues ? { leagues } : {}, ...sportTeams ? { sportTeams } : {}, updated: (/* @__PURE__ */ new Date()).toISOString(), token };
+  const os = token.startsWith("apns:") ? iosMajor(ua) : void 0;
+  const lr = store2.data.live?.[key];
+  if (lr && os) lr.os = os;
+  store2.data.devices[key] = { ...ios ? { ios } : {}, ...os ? { os } : {}, teams, prefs, ...sports ? { sports } : {}, ...leagues ? { leagues } : {}, ...sportTeams ? { sportTeams } : {}, updated: (/* @__PURE__ */ new Date()).toISOString(), token };
   store2.save();
   console.log(`push register: ${plat(token)}, football ${footballOn(store2.data.devices[key]) ? "on" : "off"}, ${teams.length} teams, ${leagues?.length ?? 0} leagues, sports ${Object.entries(sports ?? {}).filter(([, v]) => v).map(([k]) => k).join(",") || "none"}, can send ${canSend(token)}`);
   return { ok: true, alerts: canSend(token), teams: teams.length };
 }
 var hexOk = (x) => typeof x === "string" && /^[0-9a-f]{32,400}$/i.test(x);
 var devKey = (token) => crypto.createHash("sha256").update(token).digest("hex").slice(0, 32);
-function registerLive(store2, body) {
+function registerLive(store2, body, ua) {
   const token = typeof body?.token === "string" ? body.token.trim() : "";
   if (!/^apns:[0-9a-f]{32,200}$/i.test(token)) throw Object.assign(new Error("Invalid push token"), { status: 400 });
   const key = devKey(token);
   const live = store2.data.live ??= {};
   const rec = live[key] ??= { acts: {}, updated: "" };
   if (hexOk(body.start)) rec.start = body.start;
+  const os = iosMajor(ua);
+  if (os) rec.os = os;
   const match = typeof body.match === "string" && /^\d{1,12}$/.test(body.match) ? body.match : "";
   if (match && hexOk(body.activity)) rec.acts[match] = { token: body.activity, at: Date.now() };
   if (match && body.ended === true) delete rec.acts[match];
   for (const [id, a] of Object.entries(rec.acts)) if (Date.now() - a.at > 8 * 36e5) delete rec.acts[id];
   rec.updated = (/* @__PURE__ */ new Date()).toISOString();
   store2.save();
-  console.log(`push live register: start ${rec.start ? "yes" : "no"}, ${Object.keys(rec.acts).length} running${match ? `, match ${match}` : ""}`);
+  console.log(`push live register: iOS ${rec.os ?? "?"}, start ${rec.start ? "yes" : "no"}, ${Object.keys(rec.acts).length} running${match ? `, match ${match}` : ""}`);
   return { ok: true };
+}
+var channelWait = /* @__PURE__ */ new Map();
+async function channelFor(store2, matchId) {
+  const chs = store2.data.liveChannels ??= {};
+  if (chs[matchId] && !chs[matchId].ended) return chs[matchId].id;
+  if (!channelWait.has(matchId)) channelWait.set(matchId, createChannel().then((id) => {
+    if (id) {
+      chs[matchId] = { id, created: Date.now() };
+      store2.save();
+    }
+    channelWait.delete(matchId);
+    return id;
+  }));
+  return channelWait.get(matchId);
+}
+async function broadcastFor(store2, ev, m, last) {
+  const ch = store2.data.liveChannels?.[m.id];
+  if (!ch || ch.ended) return;
+  const now2 = Math.floor(Date.now() / 1e3);
+  const r = await broadcastLive(ch.id, {
+    event: ev === "ft" ? "end" : "update",
+    "content-state": liveState(m, last),
+    ...ev === "ft" ? { "dismissal-date": now2 + 30 * 60 } : { "stale-date": now2 + 3 * 3600 }
+  });
+  if (ev === "ft" || r === "gone") {
+    ch.ended = Date.now();
+    store2.save();
+  }
+}
+async function tidyChannels(store2, now2) {
+  const chs = store2.data.liveChannels;
+  if (!chs) return;
+  for (const [mid, ch] of Object.entries(chs)) {
+    if (ch.ended && now2 - ch.ended > 36e5 || now2 - ch.created > 8 * 36e5) {
+      if (await deleteChannel(ch.id)) {
+        delete chs[mid];
+        store2.save();
+      }
+    }
+  }
 }
 var startedLive = /* @__PURE__ */ new Map();
 var liveState = (m, last) => ({ home: m.hs ?? 0, away: m.as ?? 0, status: m.state === "post" ? "FT" : m.state === "in" ? m.clock || "LIVE" : "Kick-off", last, live: m.state === "in" });
@@ -753,8 +896,10 @@ async function liveFor(store2, key, d, ev, m, msg, alert, last) {
   if (!act) {
     if (ev === "ft" || !rec.start || startedLive.has(`${key}:${m.id}`)) return false;
     startedLive.set(`${key}:${m.id}`, Date.now());
+    const channel = (rec.os ?? d.os ?? 0) >= 18 ? await channelFor(store2, m.id) : null;
     const r2 = await sendLive(rec.start, {
       event: "start",
+      ...channel ? { "input-push-channel": channel } : {},
       "content-state": liveState(m, last),
       "attributes-type": "MatchAttributes",
       attributes: { matchId: m.id, homeName: m.home, awayName: m.away, league: m.leagueName ?? "" },
@@ -848,6 +993,10 @@ function startAlerts(store2) {
           if (!events.length) continue;
           for (const ev of events) {
             const scorer = ev.kind === "goal" ? await scorerOf(m, ev.side) : "";
+            if (ev.kind !== "ko") {
+              const last = ev.kind === "goal" ? `Goal: ${scorer || (ev.side === "home" ? m.home : m.away)}` : m.leagueName ?? "";
+              await broadcastFor(store2, ev.kind, m, last);
+            }
             for (const [key, d] of devices2) {
               if (!footballOn(d)) continue;
               const mine = d.teams.find((t) => t.id === m.homeId || t.id === m.awayId);
@@ -887,6 +1036,7 @@ function startAlerts(store2) {
       }
       for (const [id, s] of seen) if (now2 - s.at > 6 * 36e5) seen.delete(id);
       for (const [k, at] of startedLive) if (now2 - at > 8 * 36e5) startedLive.delete(k);
+      await tidyChannels(store2, now2);
       await sportAlerts(store2, now2);
     } catch (e) {
       console.warn("alerts tick", e.message);
@@ -1455,11 +1605,11 @@ async function api(req, res, url) {
   }
   if (p === "/push/live" && m === "POST") {
     if (limited(`pl:${clientIp(req)}`, 120, 36e5)) return fail(res, 429, "Too many requests. Try again later.");
-    return send(res, 200, registerLive(devices, await readJson(req)));
+    return send(res, 200, registerLive(devices, await readJson(req), String(req.headers["user-agent"] ?? "")));
   }
   if (p === "/push/register" && m === "POST") {
     if (limited(`pr:${clientIp(req)}`, 60, 36e5)) return fail(res, 429, "Too many requests. Try again later.");
-    return send(res, 200, registerDevice(devices, await readJson(req)));
+    return send(res, 200, registerDevice(devices, await readJson(req), String(req.headers["user-agent"] ?? "")));
   }
   if (p === "/widget" && m === "GET") {
     const id = url.searchParams.get("id") ?? "", league = url.searchParams.get("league") || void 0;
